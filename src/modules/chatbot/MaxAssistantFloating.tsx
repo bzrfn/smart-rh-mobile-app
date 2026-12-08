@@ -23,6 +23,7 @@ import { api } from '../../services/api';
 import { useAuth } from '../../contexts/AuthContext';
 import ConstellationAccent from '../../components/ConstellationAccent';
 import { getSmartRhColors } from '../../design/smartRhTheme';
+import { maxHistoryStorageKey, verifiedMaxResponse, prepareMaxRequest, readMaxSessions, redactMaxMessage, resolveMobileMaxTarget, type MaxPendingRequest } from './max.transport';
 
 const MAX_MOBILE_HISTORY_KEY = 'smart-rh:max:mobile-history:v1';
 const MAX_MOBILE_SESSIONS_KEY = 'smart-rh:max:mobile-sessions:v1';
@@ -109,11 +110,12 @@ function isFreshSession(session: MaxChatSession) {
 
 async function persistChatSessions(
   activeSessionId: string,
-  sessions: MaxChatSession[]
+  sessions: MaxChatSession[],
+  storageKey: string
 ) {
   await AsyncStorage.setItem(
-    MAX_MOBILE_SESSIONS_KEY,
-    JSON.stringify({ activeSessionId, sessions })
+    storageKey,
+    JSON.stringify({ activeSessionId, sessions: sessions.map(s => ({ ...s, messages: s.messages.slice(-60) })) })
   );
   await AsyncStorage.removeItem(MAX_MOBILE_HISTORY_KEY);
 }
@@ -198,28 +200,19 @@ function isTicketConfirmation(text: string) {
   );
 }
 
-function getMobileRoute(target: string) {
-  const routes: Record<string, string> = {
-    Asistencia: 'Asistencia',
-    CalendarioLaboral: 'CalendarioLaboral',
-    Vacaciones: 'Vacaciones',
-    Incapacidades: 'Incapacidades',
-    Documentos: 'Documentos',
-    Contratos: 'Contratos',
-    Nomina: 'Nomina',
-    Soporte: 'Soporte',
-    AdminUsuarios: 'AdminUsuarios',
-    AdminAsistenciaPendientes: 'AdminAsistenciaPendientes',
-    AdminIncapacidadesRevision: 'AdminIncapacidadesRevision',
-    VerificarCredencial: 'VerificarCredencial',
-  };
-
-  return routes[target] || '';
+export default function MaxAssistantFloating() {
+  const { user } = useAuth();
+  return user ? <MaxConversation key={`${user.id}:${user.role}`} /> : null;
 }
 
-export default function MaxAssistantFloating() {
+function MaxConversation() {
   const navigation = useNavigation<any>();
   const { user, theme } = useAuth();
+  const storageKey = maxHistoryStorageKey(user!.id, user!.role, 'mobile');
+  const requestLock = useRef(false);
+  const pendingRequest = useRef<MaxPendingRequest | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const isDark = theme === 'dark';
   const colors = getColors(isDark);
   const styles = getStyles(isDark);
@@ -248,17 +241,19 @@ export default function MaxAssistantFloating() {
   useEffect(() => {
     if (maxHistoryReady) return;
 
-    AsyncStorage.getItem(MAX_MOBILE_HISTORY_KEY)
-      .then(async (raw) => {
-        const sessionsRaw = await AsyncStorage.getItem(MAX_MOBILE_SESSIONS_KEY);
+    let active = true;
+    // Old global histories have no verifiable owner; never import them into
+    // another authenticated account on a shared phone.
+    AsyncStorage.multiRemove([MAX_MOBILE_HISTORY_KEY, MAX_MOBILE_SESSIONS_KEY])
+      .then(() => AsyncStorage.getItem(storageKey))
+      .then(async (sessionsRaw) => {
+        if (!active) return;
         if (sessionsRaw) {
           const payload = JSON.parse(sessionsRaw) as {
             activeSessionId?: string;
             sessions?: MaxChatSession[];
           };
-          const sessions = Array.isArray(payload.sessions)
-            ? payload.sessions.filter(isFreshSession).slice(0, MAX_CHAT_HISTORY_LIMIT)
-            : [];
+          const sessions: MaxChatSession[] = readMaxSessions(payload);
 
           if (sessions.length > 0) {
             const activeSession =
@@ -272,28 +267,15 @@ export default function MaxAssistantFloating() {
           }
         }
 
-        if (!raw) return;
-
-        const payload = JSON.parse(raw) as { savedAt?: number; messages?: unknown[] };
-        const isFresh = typeof payload.savedAt === 'number' && Date.now() - payload.savedAt <= MAX_MOBILE_HISTORY_TTL_MS;
-
-        if (isFresh && Array.isArray(payload.messages) && payload.messages.length > 0) {
-          const migratedSession = buildChatSession(payload.messages as Message[]);
-          setChatSessions([migratedSession]);
-          setActiveSessionId(migratedSession.id);
-          setMessages(migratedSession.messages);
-        } else {
-          void AsyncStorage.removeItem(MAX_MOBILE_HISTORY_KEY);
-        }
       })
       .catch(() => {
-        void AsyncStorage.removeItem(MAX_MOBILE_HISTORY_KEY);
-        void AsyncStorage.removeItem(MAX_MOBILE_SESSIONS_KEY);
+        // Ignore corrupt or unavailable local history; the chat remains usable.
       })
       .finally(() => {
-        setMaxHistoryReady(true);
+        if (active) setMaxHistoryReady(true);
       });
-  }, [maxHistoryReady]);
+    return () => { active = false; };
+  }, [maxHistoryReady, storageKey]);
 
   useEffect(() => {
     if (!maxHistoryReady) return;
@@ -312,7 +294,7 @@ export default function MaxAssistantFloating() {
       .slice(0, MAX_CHAT_HISTORY_LIMIT);
 
     setChatSessions(nextSessions);
-    void persistChatSessions(activeSessionId, nextSessions).catch(() => {
+    void persistChatSessions(activeSessionId, nextSessions, storageKey).catch(() => {
       // El historial local no debe bloquear el chat.
     });
   }, [activeSessionId, maxHistoryReady, messages]);
@@ -352,9 +334,8 @@ export default function MaxAssistantFloating() {
       .find((item) => item.author === 'assistant' && item.response);
 
     return Boolean(
-      lastQuestion &&
-        !hasCreatedTicket &&
-        latestAssistant?.response?.requiere_escalamiento
+      lastQuestion && latestAssistant?.response?.puede_crear_ticket &&
+        latestAssistant?.response?.intent === 'ticket_borrador_listo'
     );
   }, [hasCreatedTicket, lastQuestion, messages]);
 
@@ -376,6 +357,7 @@ export default function MaxAssistantFloating() {
   };
 
   const startNewChat = () => {
+    if (requestLock.current) return;
     const session = buildChatSession();
 
     setActiveSessionId(session.id);
@@ -386,6 +368,7 @@ export default function MaxAssistantFloating() {
   };
 
   const openChatSession = (session: MaxChatSession) => {
+    if (requestLock.current) return;
     setActiveSessionId(session.id);
     setMessages(session.messages);
     setSelectedHistoryId(session.id);
@@ -395,7 +378,15 @@ export default function MaxAssistantFloating() {
     setShowSuggestions(false);
   };
 
-  const deleteChatSession = (sessionId: string) => {
+  const deleteChatSession = async (sessionId: string) => {
+    if (requestLock.current) return;
+    requestLock.current = true;
+    try {
+      const { data } = await api.delete(`/chatbot/conversaciones/${encodeURIComponent(sessionId)}?canal=mobile`);
+      if (data?.ok !== true) throw new Error('No se confirmó la eliminación.');
+      if (!mounted.current) return;
+    } catch { if (mounted.current) setError('No pude eliminar la conversación del servidor. Intenta nuevamente.'); return; }
+    finally { requestLock.current = false; }
     const remainingSessions = chatSessions.filter((session) => session.id !== sessionId);
     const fallbackSession = remainingSessions[0] || buildChatSession();
     const nextSessions = remainingSessions.length ? remainingSessions : [fallbackSession];
@@ -408,7 +399,7 @@ export default function MaxAssistantFloating() {
       resetComposerState();
     }
 
-    void persistChatSessions(nextActiveId, nextSessions).catch(() => {
+    void persistChatSessions(nextActiveId, nextSessions, storageKey).catch(() => {
       // El historial local no debe bloquear el chat.
     });
 
@@ -417,15 +408,23 @@ export default function MaxAssistantFloating() {
     }
   };
 
-  const clearAllChatSessions = () => {
+  const clearAllChatSessions = async () => {
+    if (requestLock.current) return;
+    requestLock.current = true;
+    try {
+      const { data } = await api.delete('/chatbot/conversaciones?canal=mobile');
+      if (data?.ok !== true) throw new Error('No se confirmó la eliminación.');
+      if (!mounted.current) return;
+    } catch { if (mounted.current) setError('No pude eliminar el historial del servidor. Intenta nuevamente.'); return; }
+    finally { requestLock.current = false; }
     const session = buildChatSession();
 
     void AsyncStorage.removeItem(MAX_MOBILE_HISTORY_KEY);
-    void AsyncStorage.removeItem(MAX_MOBILE_SESSIONS_KEY);
+    void AsyncStorage.removeItem(storageKey).catch(() => {});
     setChatSessions([session]);
     setActiveSessionId(session.id);
     setMessages(session.messages);
-    void persistChatSessions(session.id, [session]).catch(() => {
+    void persistChatSessions(session.id, [session], storageKey).catch(() => {
       // El historial local no debe bloquear el chat.
     });
     resetComposerState();
@@ -543,10 +542,13 @@ export default function MaxAssistantFloating() {
     screenSize.height - keyboardHeight - safeTopInset - 18
   );
 
-  async function sendMessage(nextMessage?: string) {
-    const cleanMessage = String(nextMessage || message).trim();
+  async function sendMessage(nextMessage?: string, confirmTicket = false) {
+    const cleanMessage = redactMaxMessage(String(nextMessage || message).trim());
 
-    if (!cleanMessage || loading) return;
+    if (!cleanMessage || requestLock.current) return;
+    requestLock.current = true;
+    pendingRequest.current = prepareMaxRequest(pendingRequest.current, activeSessionId, cleanMessage, confirmTicket, buildId);
+    const requestId = pendingRequest.current.id;
 
     const isQuickSuggestion = Boolean(nextMessage) && suggestions.some(
       (item) => item.trim().toLowerCase() === cleanMessage.toLowerCase()
@@ -558,9 +560,9 @@ export default function MaxAssistantFloating() {
     setShowSuggestions(isQuickSuggestion);
     setLastQuestion(cleanMessage);
     setMessages((current) => [
-      ...current,
+      ...current.filter(item => item.id !== requestId),
       {
-        id: buildId(),
+        id: requestId,
         author: 'user',
         text: cleanMessage,
         createdAt: Date.now(),
@@ -574,18 +576,21 @@ export default function MaxAssistantFloating() {
         mensaje: cleanMessage,
         historial: historyPayload,
         canal: 'mobile',
-      });
+        conversacion_id: activeSessionId,
+        solicitud_id: requestId,
+        crear_ticket: pendingRequest.current.confirmTicket,
+      }, { timeout: 30000 });
 
-      const response = data?.respuesta as ChatbotResponse;
+      const response = verifiedMaxResponse(data) as ChatbotResponse;
+      pendingRequest.current = null;
+      if (!mounted.current) return;
 
       setMessages((current) => [
         ...current,
         {
           id: buildId(),
           author: 'assistant',
-          text:
-            response?.respuesta ||
-            'No pude generar una respuesta segura. Dame un poco más de contexto.',
+          text: response.respuesta,
           createdAt: Date.now(),
           response,
         },
@@ -597,56 +602,27 @@ export default function MaxAssistantFloating() {
         setSuggestions([]);
       }
     } catch (err: any) {
+      if (!mounted.current) return;
+      setMessage(cleanMessage);
       setError(
-        err?.response?.data?.message ||
+        err?.response?.data?.message || err?.message ||
           'No se pudo contactar a Max. Revisa conexión o intenta de nuevo.'
       );
     } finally {
-      setLoading(false);
+      requestLock.current = false;
+      if (mounted.current) setLoading(false);
     }
   }
 
   async function createTicket() {
-    if (!lastQuestion || ticketLoading) return;
-
-    try {
-      setTicketLoading(true);
-      setError('');
-
-      const { data } = await api.post('/chatbot/mensaje', {
-        mensaje: lastQuestion,
-        historial: historyPayload,
-        canal: 'mobile',
-        crear_ticket: true,
-      });
-
-      const ticketId = data?.ticket?._id;
-
-      setMessages((current) => [
-        ...current,
-        {
-          id: buildId(),
-          author: 'assistant',
-          text: ticketId
-            ? `Listo. Creé el ticket con folio ${ticketId}. Puedes darle seguimiento desde Soporte.`
-            : 'Listo. Envié la consulta a soporte con el contexto disponible.',
-          createdAt: Date.now(),
-        },
-      ]);
-      setLastQuestion('');
-    } catch (err: any) {
-      Alert.alert(
-        'No se pudo crear el ticket',
-        err?.response?.data?.message ||
-          'Intenta nuevamente o abre Soporte manualmente.'
-      );
-    } finally {
-      setTicketLoading(false);
-    }
+    if (!canCreateContextTicket || requestLock.current) return;
+    setTicketLoading(true);
+    try { await sendMessage('Sí, crear el ticket', true); }
+    finally { if (mounted.current) setTicketLoading(false); }
   }
 
   function navigateAction(action: ChatbotAction) {
-    const route = getMobileRoute(action.target);
+    const route = resolveMobileMaxTarget(action.target, user!.role);
 
     if (!route) {
       Alert.alert(
@@ -852,7 +828,7 @@ export default function MaxAssistantFloating() {
 
                     {item.response?.pasos?.length ? (
                       <View style={styles.stepsWrap}>
-                        {item.response.pasos.slice(0, 4).map((step, index) => (
+                        {item.response.pasos.map((step, index) => (
                           <Text key={`${item.id}-step-${index}`} style={styles.stepText}>
                             {index + 1}. {step}
                           </Text>
@@ -1064,6 +1040,7 @@ export default function MaxAssistantFloating() {
                   </View>
 
                   <TextInput
+                    maxLength={4000}
                     style={styles.input}
                     value={message}
                     onChangeText={setMessage}
