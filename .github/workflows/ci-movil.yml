@@ -33,7 +33,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: ./node_modules/.bin/tsc --noEmit
       - name: Probar diseño y navegación
-        run: node --test --test-reporter=junit tests/screenLayout.test.cjs > layout.xml
+        run: node --test --test-reporter=junit tests/screenLayout.test.cjs tests/maxTransport.test.cjs > layout.xml
       - name: Exportar iOS
         run: ./node_modules/.bin/expo export --platform ios --output-dir build-ci/ios --max-workers 2
       - name: Exportar Android
